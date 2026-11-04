@@ -199,6 +199,7 @@ extension NIOSSLExtraError {
         case invalidSNIHostname
         case unknownPrivateKeyFileType
         case noForwardProgress
+        case failedToLoadPublicKey
     }
 }
 
@@ -241,6 +242,9 @@ extension NIOSSLExtraError {
     /// it would potentially spin loop indefinitely.
     static let noForwardProgress = NIOSSLExtraError(baseError: .noForwardProgress, description: nil)
 
+    /// The bytes couldn't be parsed as a supported public key.
+    public static let failedToLoadPublicKey = NIOSSLExtraError(baseError: .failedToLoadPublicKey, description: nil)
+
     @inline(never)
     internal static func failedToValidateHostname(expectedName: String) -> NIOSSLExtraError {
         let description = "Couldn't find \(expectedName) in certificate from peer"
@@ -263,6 +267,11 @@ extension NIOSSLExtraError {
     internal static func unknownPrivateKeyFileType(path: String) -> NIOSSLExtraError {
         let description = "Unknown private key file type for \(path)"
         return NIOSSLExtraError(baseError: .unknownPrivateKeyFileType, description: description)
+    }
+
+    @inline(never)
+    internal static func failedToLoadPublicKey(reason: String) -> NIOSSLExtraError {
+        NIOSSLExtraError(baseError: .failedToLoadPublicKey, description: reason)
     }
 }
 
