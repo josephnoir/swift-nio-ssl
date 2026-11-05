@@ -71,6 +71,7 @@ SwiftNIO SSL        | Minimum Swift Version
 
 - <doc:quantum-secure-tls>
 - <doc:trust-roots-behavior>
+- <doc:raw-public-keys>
 
 ### Channel Handlers
 
