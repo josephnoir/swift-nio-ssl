@@ -427,6 +427,21 @@ internal final class SSLConnection {
         return NIOSSLCertificate.fromUnsafePointer(takingOwnership: certPtr)
     }
 
+    /// Get the raw public key (RFC 7250) the peer presented, as a managed object, if it presented one.
+    ///
+    /// BoringSSL reads this from the session, which holds a key as soon as the peer sends it. That is before the key
+    /// has been verified or proven, and it stays there if the handshake then fails. Callers must only expose the
+    /// key once the handshake has succeeded.
+    func getPeerRawPublicKey() -> NIOSSLPublicKey? {
+        guard let keyPtr = SSL_get0_peer_rpk(self.ssl) else {
+            return nil
+        }
+
+        // The pointer is borrowed from the session, and the wrapper releases a reference when it goes away.
+        EVP_PKEY_up_ref(keyPtr)
+        return NIOSSLPublicKey.fromInternalPointer(takingOwnership: keyPtr)
+    }
+
     /// Drops persistent connection state.
     ///
     /// Must only be called when the connection is no longer needed. The rest of this object

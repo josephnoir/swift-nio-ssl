@@ -15,6 +15,7 @@
 @_implementationOnly import CNIOBoringSSL
 import NIOCore
 import NIOEmbedded
+import NIOTLS
 
 @testable import NIOSSL
 
@@ -45,14 +46,42 @@ private func makeIdentity(
     return (NIOSSLPrivateKey.fromUnsafePointer(takingOwnership: pkey), publicKey)
 }
 
+/// Records what `nioSSL_peerAuthenticatedRawPublicKey()` returns when the handshake completes and when the channel
+/// becomes inactive, because an application can ask at either point.
+///
+/// A result is `nil` until its event arrives, and a failed lookup stays a `.failure`. So neither can be mistaken for
+/// a peer without a key.
+final class PeerAuthenticatedRawPublicKeyRecorder: ChannelInboundHandler {
+    typealias InboundIn = Any
+
+    private(set) var atHandshakeCompleted: Result<NIOSSLPublicKey?, Error>?
+    private(set) var atChannelInactive: Result<NIOSSLPublicKey?, Error>?
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if let event = event as? TLSUserEvent, case .handshakeCompleted = event {
+            self.atHandshakeCompleted = Result {
+                try context.pipeline.syncOperations.nioSSL_peerAuthenticatedRawPublicKey()
+            }
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.atChannelInactive = Result { try context.pipeline.syncOperations.nioSSL_peerAuthenticatedRawPublicKey() }
+        context.fireChannelInactive()
+    }
+}
+
 /// A NIOSSL client and server wired back to back in memory. Each pipeline ends with a
-/// HandshakeCompletedHandler and an ErrorCatcher<Error>, both from TLSConfigurationTest.swift, so
-/// handshake failures are recorded rather than thrown.
+/// HandshakeCompletedHandler, an ErrorCatcher<Error> (both from TLSConfigurationTest.swift, so
+/// failures are recorded rather than thrown) and a PeerAuthenticatedRawPublicKeyRecorder.
 final class InMemoryTLSPair {
     let client: EmbeddedChannel
     let server: EmbeddedChannel
     let clientHandler: NIOSSLClientHandler
     let serverHandler: NIOSSLServerHandler
+    let clientRecorder = PeerAuthenticatedRawPublicKeyRecorder()
+    let serverRecorder = PeerAuthenticatedRawPublicKeyRecorder()
 
     private let clientHandshake = HandshakeCompletedHandler()
     private let serverHandshake = HandshakeCompletedHandler()
@@ -75,12 +104,14 @@ final class InMemoryTLSPair {
         try self.client.pipeline.syncOperations.addHandlers(
             self.clientHandler,
             self.clientHandshake,
-            self.clientErrorCatcher
+            self.clientErrorCatcher,
+            self.clientRecorder
         )
         try self.server.pipeline.syncOperations.addHandlers(
             self.serverHandler,
             self.serverHandshake,
-            self.serverErrorCatcher
+            self.serverErrorCatcher,
+            self.serverRecorder
         )
     }
 
@@ -126,6 +157,12 @@ final class RawBoringSSLPeer {
         /// Offers only a raw public key as the client certificate type, without holding one. BoringSSL then
         /// negotiates raw public keys and sends no key. Only used by clients.
         var offersRawPublicKeyWithoutHavingOne = false
+        /// A raw public key to present, signing with this private key.
+        var rawPublicKeyIdentity: NIOSSLPrivateKey? = nil
+        /// Keeps the sessions that NIOSSL issues in `receivedSessions`. Only used by clients.
+        var collectsSessions = false
+        /// A session of an earlier connection, to offer for resumption. Only used by clients.
+        var sessionToResume: RawBoringSSLSession? = nil
     }
 
     private let ssl: OpaquePointer
@@ -135,11 +172,20 @@ final class RawBoringSSLPeer {
     private let writeBIO: OpaquePointer
     /// Signs for `Configuration.forgedRawPublicKey`. BoringSSL only borrows it, so it must outlive `ssl`.
     private let forgedKeyMethod: UnsafeMutablePointer<SSL_PRIVATE_KEY_METHOD>
+    private let collectsSessions: Bool
 
     private(set) var isHandshakeComplete = false
 
     /// Set once `SSL_do_handshake` fails fatally.
     private(set) var handshakeError: String? = nil
+
+    /// The sessions NIOSSL issued, if `Configuration.collectsSessions` is set.
+    private(set) var receivedSessions: [RawBoringSSLSession] = []
+
+    /// Whether the handshake resumed a session instead of authenticating NIOSSL anew.
+    var isSessionReused: Bool {
+        SSL_session_reused(self.ssl) == 1
+    }
 
     /// The `TLSEXT_cert_type_*` value of what NIOSSL presented.
     var peerCertificateType: CInt {
@@ -204,6 +250,25 @@ final class RawBoringSSLPeer {
             precondition(SSL_CTX_add1_credential(context, credential) == 1)
             SSL_CREDENTIAL_free(credential)
         }
+        if let identity = configuration.rawPublicKeyIdentity {
+            let credential = identity.withUnsafeMutableEVPPKEYPointer { SSL_CREDENTIAL_new_raw_public_key($0) }!
+            precondition(SSL_CTX_add1_credential(context, credential) == 1)
+            SSL_CREDENTIAL_free(credential)
+        }
+        if configuration.collectsSessions {
+            // BoringSSL clients only hand out TLS 1.3 sessions through this callback.
+            SSL_CTX_set_session_cache_mode(context, SSL_SESS_CACHE_CLIENT)
+            SSL_CTX_sess_set_new_cb(context) { ssl, session in
+                guard let ssl, let session, let peer = SSL_get_ex_data(ssl, rawBoringSSLPeerIndex) else {
+                    return 0
+                }
+                Unmanaged<RawBoringSSLPeer>.fromOpaque(peer).takeUnretainedValue().receivedSessions.append(
+                    RawBoringSSLSession(takingOwnership: session)
+                )
+                // We took ownership of the session.
+                return 1
+            }
+        }
         if let leaf = configuration.certificateChain.first {
             precondition(leaf.withUnsafeMutableX509Pointer { SSL_CTX_use_certificate(context, $0) } == 1)
         }
@@ -218,7 +283,13 @@ final class RawBoringSSLPeer {
         self.readBIO = BIO_new(BIO_s_mem())!
         self.writeBIO = BIO_new(BIO_s_mem())!
         self.forgedKeyMethod = forgedKeyMethod
+        self.collectsSessions = configuration.collectsSessions
         SSL_set_bio(self.ssl, self.readBIO, self.writeBIO)
+        // For the session callback. `ssl` doesn't outlive `self`, so it doesn't need a reference.
+        precondition(SSL_set_ex_data(self.ssl, rawBoringSSLPeerIndex, Unmanaged.passUnretained(self).toOpaque()) == 1)
+        if let session = configuration.sessionToResume {
+            precondition(SSL_set_session(self.ssl, session.pointer) == 1)
+        }
         if configuration.isServer {
             SSL_set_accept_state(self.ssl)
         } else {
@@ -254,6 +325,13 @@ final class RawBoringSSLPeer {
             }
         }
 
+        if self.isHandshakeComplete && self.collectsSessions {
+            // Only `SSL_read` processes the session tickets that arrive after the handshake. This also reads, and
+            // drops, up to a kilobyte of application data.
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            _ = buffer.withUnsafeMutableBytes { SSL_read(self.ssl, $0.baseAddress, CInt($0.count)) }
+        }
+
         let pending = BIO_pending(self.writeBIO)
         if pending == 0 {
             return []
@@ -262,6 +340,23 @@ final class RawBoringSSLPeer {
         let read = output.withUnsafeMutableBytes { BIO_read(self.writeBIO, $0.baseAddress, CInt($0.count)) }
         precondition(Int(read) == pending)
         return output
+    }
+}
+
+/// The `SSL` ex_data index under which a `RawBoringSSLPeer` stores itself, so BoringSSL's callbacks can find it.
+private let rawBoringSSLPeerIndex = SSL_get_ex_new_index(0, nil, nil, nil, nil)
+
+/// A session that a `RawBoringSSLPeer` client received, to resume with another one.
+final class RawBoringSSLSession {
+    /// The `SSL_SESSION`, of which this object owns a reference.
+    fileprivate let pointer: OpaquePointer
+
+    fileprivate init(takingOwnership pointer: OpaquePointer) {
+        self.pointer = pointer
+    }
+
+    deinit {
+        SSL_SESSION_free(self.pointer)
     }
 }
 

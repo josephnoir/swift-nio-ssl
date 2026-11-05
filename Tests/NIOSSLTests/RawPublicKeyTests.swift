@@ -299,7 +299,8 @@ final class RawPublicKeyTests: XCTestCase {
 
     func testClientAcceptsAnyPinnedKey() throws {
         let server = makeP256Identity()
-        var clientConfiguration = self.makeRawPublicKeyClientConfiguration(pinning: makeP256Identity().publicKey)
+        let otherPin = makeP256Identity().publicKey
+        var clientConfiguration = self.makeRawPublicKeyClientConfiguration(pinning: otherPin)
         // Several pins allow key rotation, so the peer's key doesn't have to be the first.
         clientConfiguration.trustedRawPublicKeys?.append(server.publicKey)
         let pair = try InMemoryTLSPair(
@@ -310,6 +311,9 @@ final class RawPublicKeyTests: XCTestCase {
         try pair.handshake()
 
         self.assertHandshakeSucceeded(pair)
+        // The key the server authenticated with, not just the first pin.
+        XCTAssertEqual(pair.clientHandler.peerAuthenticatedRawPublicKey, server.publicKey)
+        XCTAssertNotEqual(pair.clientHandler.peerAuthenticatedRawPublicKey, otherPin)
     }
 
     func testClientRejectsUnpinnedServerKey() throws {
@@ -788,11 +792,217 @@ final class RawPublicKeyTests: XCTestCase {
         let allHandshakes = EventLoopFuture.andAllSucceed(handshakes.map(\.futureResult), on: group.next())
         XCTAssertNoThrow(try allHandshakes.timeout(after: .seconds(10)).wait())
     }
+
+    func testPeerAuthenticatedRawPublicKeyAfterSuccessfulHandshake() throws {
+        let (pair, serverKey, clientKey) = try self.makeMutualRawPublicKeyPair()
+
+        try pair.handshake()
+
+        self.assertHandshakeSucceeded(pair)
+        XCTAssertEqual(pair.clientHandler.peerAuthenticatedRawPublicKey, serverKey)
+        XCTAssertEqual(pair.serverHandler.peerAuthenticatedRawPublicKey, clientKey)
+        XCTAssertEqual(try pair.client.nioSSL_peerAuthenticatedRawPublicKey().wait(), serverKey)
+        XCTAssertEqual(try pair.server.nioSSL_peerAuthenticatedRawPublicKey().wait(), clientKey)
+        XCTAssertEqual(try pair.client.pipeline.syncOperations.nioSSL_peerAuthenticatedRawPublicKey(), serverKey)
+        XCTAssertEqual(try pair.server.pipeline.syncOperations.nioSSL_peerAuthenticatedRawPublicKey(), clientKey)
+    }
+
+    func testPeerAuthenticatedRawPublicKeyInHandshakeCompletedEvent() throws {
+        let (pair, serverKey, clientKey) = try self.makeMutualRawPublicKeyPair()
+
+        try pair.handshake()
+
+        // The gate must already be open when the event fires.
+        self.assertHandshakeSucceeded(pair)
+        XCTAssertEqual(try XCTUnwrap(pair.clientRecorder.atHandshakeCompleted).get(), serverKey)
+        XCTAssertEqual(try XCTUnwrap(pair.serverRecorder.atHandshakeCompleted).get(), clientKey)
+    }
+
+    func testPeerAuthenticatedRawPublicKeyIsNilBeforeHandshake() throws {
+        let (pair, _, _) = try self.makeMutualRawPublicKeyPair()
+
+        XCTAssertNil(pair.clientHandler.peerAuthenticatedRawPublicKey)
+        XCTAssertNil(pair.serverHandler.peerAuthenticatedRawPublicKey)
+        XCTAssertNil(try pair.client.nioSSL_peerAuthenticatedRawPublicKey().wait())
+        XCTAssertNil(try pair.server.pipeline.syncOperations.nioSSL_peerAuthenticatedRawPublicKey())
+    }
+
+    func testPeerAuthenticatedRawPublicKeyIsNilForX509Peer() throws {
+        let server = self.makeDualServer()
+        var clientConfiguration = TLSConfiguration.makeClientConfiguration()
+        clientConfiguration.trustRoots = .certificates([server.certificate])
+        clientConfiguration.certificateVerification = .noHostnameVerification
+        let pair = try InMemoryTLSPair(
+            clientConfiguration: clientConfiguration,
+            serverConfiguration: server.configuration
+        )
+
+        try pair.handshake()
+
+        // The handshake succeeded with the certificate, so the missing key isn't for lack of a handshake.
+        self.assertHandshakeSucceeded(pair)
+        XCTAssertEqual(pair.clientHandler.peerCertificate, server.certificate)
+        XCTAssertNil(pair.clientHandler.peerAuthenticatedRawPublicKey)
+        XCTAssertNil(try XCTUnwrap(pair.clientRecorder.atHandshakeCompleted).get())
+        XCTAssertNil(pair.serverHandler.peerAuthenticatedRawPublicKey)
+    }
+
+    func testPeerAuthenticatedRawPublicKeyIsNilAfterForgedSignature() throws {
+        let victim = makeP256Identity()
+
+        // A server that presents the victim's pinned key without the private key to sign with.
+        let attackerServer = RawBoringSSLPeer(.init(isServer: true, forgedRawPublicKey: victim.publicKey))
+        let client = try NIOSSLClientHandler(
+            context: NIOSSLContext(configuration: self.makeRawPublicKeyClientConfiguration(pinning: victim.publicKey)),
+            serverHostname: nil
+        )
+
+        let clientOutcome = try self.handshake(client, with: attackerServer)
+
+        // BoringSSL's session holds the victim's key, which passed the pin check. The signature didn't.
+        XCTAssertFalse(clientOutcome.handshakeSucceeded)
+        self.assertHandshakeFailed(clientOutcome.errors, with: "BAD_SIGNATURE")
+        XCTAssertNil(client.peerAuthenticatedRawPublicKey)
+        XCTAssertNil(try XCTUnwrap(clientOutcome.recorder.atChannelInactive).get())
+
+        // The same from the server's side: a client that forges the victim's key mustn't pass for the victim.
+        let attackerClient = RawBoringSSLPeer(
+            .init(isServer: false, acceptedPeerCertTypes: [rpk], forgedRawPublicKey: victim.publicKey)
+        )
+        let server = try NIOSSLServerHandler(
+            context: NIOSSLContext(
+                configuration: self.makeRawPublicKeyServerConfiguration(
+                    identity: makeP256Identity().privateKey,
+                    pinning: victim.publicKey
+                )
+            )
+        )
+
+        let serverOutcome = try self.handshake(server, with: attackerClient)
+
+        XCTAssertFalse(serverOutcome.handshakeSucceeded)
+        self.assertHandshakeFailed(serverOutcome.errors, with: "BAD_SIGNATURE")
+        XCTAssertNil(server.peerAuthenticatedRawPublicKey)
+        XCTAssertNil(try XCTUnwrap(serverOutcome.recorder.atChannelInactive).get())
+    }
+
+    func testPeerAuthenticatedRawPublicKeyIsNilAfterRejectedKey() throws {
+        // A server that rejects the client's key. Its session holds that key all the same.
+        let server = makeP256Identity()
+        let serverRejects = try InMemoryTLSPair(
+            clientConfiguration: self.makeRawPublicKeyClientConfiguration(
+                pinning: server.publicKey,
+                identity: makeP256Identity().privateKey
+            ),
+            serverConfiguration: self.makeRawPublicKeyServerConfiguration(
+                identity: server.privateKey,
+                pinning: makeP256Identity().publicKey
+            )
+        )
+
+        try serverRejects.handshake()
+
+        XCTAssertFalse(serverRejects.serverHandshakeSucceeded)
+        self.assertHandshakeFailed(serverRejects.serverErrors, with: "CERTIFICATE_VERIFY_FAILED")
+        XCTAssertNil(serverRejects.serverHandler.peerAuthenticatedRawPublicKey)
+        XCTAssertNil(try XCTUnwrap(serverRejects.serverRecorder.atChannelInactive).get())
+        // In TLS 1.3 the client completed its handshake before the server rejected it, having authenticated the server.
+        XCTAssertEqual(serverRejects.clientHandler.peerAuthenticatedRawPublicKey, server.publicKey)
+
+        // A client that rejects the server's key.
+        let clientRejects = try InMemoryTLSPair(
+            clientConfiguration: self.makeRawPublicKeyClientConfiguration(pinning: makeP256Identity().publicKey),
+            serverConfiguration: .makeServerConfiguration(rawPublicKeyIdentity: makeP256Identity().privateKey)
+        )
+
+        try clientRejects.handshake()
+
+        XCTAssertFalse(clientRejects.clientHandshakeSucceeded)
+        self.assertHandshakeFailed(clientRejects.clientErrors, with: "CERTIFICATE_VERIFY_FAILED")
+        XCTAssertNil(clientRejects.clientHandler.peerAuthenticatedRawPublicKey)
+        XCTAssertNil(try XCTUnwrap(clientRejects.clientRecorder.atChannelInactive).get())
+    }
+
+    func testPeerAuthenticatedRawPublicKeyRemainsAvailableAfterClose() throws {
+        let server = makeP256Identity()
+        let pair = try InMemoryTLSPair(
+            clientConfiguration: self.makeRawPublicKeyClientConfiguration(pinning: server.publicKey),
+            serverConfiguration: .makeServerConfiguration(rawPublicKeyIdentity: server.privateKey)
+        )
+        try pair.handshake()
+        self.assertHandshakeSucceeded(pair)
+
+        pair.client.close(promise: nil)
+        // The server never answers the close_notify, so let NIOSSL's shutdown time out.
+        pair.client.embeddedEventLoop.advanceTime(by: .hours(1))
+        _ = try pair.client.finish(acceptAlreadyClosed: true)
+
+        XCTAssertEqual(try XCTUnwrap(pair.clientRecorder.atChannelInactive).get(), server.publicKey)
+        // By now the handler has left the pipeline, and its connection is closed.
+        XCTAssertNil(pair.clientHandler.channel)
+        XCTAssertEqual(pair.clientHandler.peerAuthenticatedRawPublicKey, server.publicKey)
+    }
+
+    func testPeerAuthenticatedRawPublicKeyAfterResumption() throws {
+        let client = makeP256Identity()
+        let serverContext = try NIOSSLContext(
+            configuration: self.makeRawPublicKeyServerConfiguration(
+                identity: makeP256Identity().privateKey,
+                pinning: client.publicKey
+            )
+        )
+        let session = try self.establishSession(with: serverContext, presenting: client.privateKey)
+
+        // A client that holds the session but not the private key, so it can't sign.
+        let resumingClient = RawBoringSSLPeer(
+            .init(isServer: false, acceptedPeerCertTypes: [rpk], sessionToResume: session)
+        )
+        let server = NIOSSLServerHandler(context: serverContext)
+        let outcome = try self.handshake(server, with: resumingClient)
+
+        self.assertHandshakeSucceeded(outcome, resumingClient)
+        XCTAssertTrue(resumingClient.isSessionReused)
+        // The key the client authenticated with when it established the session.
+        XCTAssertEqual(server.peerAuthenticatedRawPublicKey, client.publicKey)
+        XCTAssertEqual(try XCTUnwrap(outcome.recorder.atHandshakeCompleted).get(), client.publicKey)
+    }
+
+    func testNewContextDoesNotResumeSessionsOfTheOldOne() throws {
+        let server = makeP256Identity()
+        let client = makeP256Identity()
+        let oldContext = try NIOSSLContext(
+            configuration: self.makeRawPublicKeyServerConfiguration(
+                identity: server.privateKey,
+                pinning: client.publicKey
+            )
+        )
+        let session = try self.establishSession(with: oldContext, presenting: client.privateKey)
+
+        // Dropping the client's pin takes a new context.
+        let newContext = try NIOSSLContext(
+            configuration: self.makeRawPublicKeyServerConfiguration(
+                identity: server.privateKey,
+                pinning: makeP256Identity().publicKey
+            )
+        )
+        let resumingClient = RawBoringSSLPeer(
+            .init(isServer: false, acceptedPeerCertTypes: [rpk], sessionToResume: session)
+        )
+        let newServer = NIOSSLServerHandler(context: newContext)
+        let outcome = try self.handshake(newServer, with: resumingClient)
+
+        // The new context can't decrypt the old ticket, so the client would have to authenticate anew.
+        XCTAssertFalse(resumingClient.isSessionReused)
+        XCTAssertFalse(outcome.handshakeSucceeded)
+        XCTAssertNil(newServer.peerAuthenticatedRawPublicKey)
+    }
 }
 
 extension RawPublicKeyTests {
     /// What the NIOSSL side of a handshake against a `RawBoringSSLPeer` recorded.
-    private typealias NIOSSLOutcome = (handshakeSucceeded: Bool, errors: [Error])
+    private typealias NIOSSLOutcome = (
+        handshakeSucceeded: Bool, errors: [Error], recorder: PeerAuthenticatedRawPublicKeyRecorder
+    )
 
     /// Runs a NIOSSL server configured with `configuration` against the raw client `peer`.
     private func handshake(
@@ -813,21 +1023,49 @@ extension RawPublicKeyTests {
         )
     }
 
-    private func handshake(_ handler: NIOSSLHandler, with peer: RawBoringSSLPeer) throws -> NIOSSLOutcome {
+    /// Runs `handler` against `peer`. If `writeAfterHandshake` is set, `handler` then writes it to `peer`.
+    private func handshake(
+        _ handler: NIOSSLHandler,
+        with peer: RawBoringSSLPeer,
+        writeAfterHandshake: String? = nil
+    ) throws -> NIOSSLOutcome {
         let channel = EmbeddedChannel()
         let handshakeCompleted = HandshakeCompletedHandler()
         let errors = ErrorCatcher<Error>()
+        let recorder = PeerAuthenticatedRawPublicKeyRecorder()
         defer {
             // The raw peer never answers NIOSSL's close_notify, so let NIOSSL's shutdown time out.
             channel.close(promise: nil)
             channel.embeddedEventLoop.advanceTime(by: .hours(1))
         }
-        try channel.pipeline.syncOperations.addHandlers(handler, handshakeCompleted, errors)
+        try channel.pipeline.syncOperations.addHandlers(handler, handshakeCompleted, errors, recorder)
 
         try channel.connect(to: SocketAddress(unixDomainSocketPath: "/tmp/whatever")).wait()
         try interactInMemory(channel: channel, peer: peer)
+        if let writeAfterHandshake {
+            channel.writeAndFlush(channel.allocator.buffer(string: writeAfterHandshake), promise: nil)
+            try interactInMemory(channel: channel, peer: peer)
+        }
 
-        return (handshakeCompleted.handshakeSucceeded, errors.errors)
+        return (handshakeCompleted.handshakeSucceeded, errors.errors, recorder)
+    }
+
+    /// Runs a full handshake of a raw client that presents `identity` against a NIOSSL server using `context`, and
+    /// returns a session that the server issued.
+    private func establishSession(
+        with context: NIOSSLContext,
+        presenting identity: NIOSSLPrivateKey,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> RawBoringSSLSession {
+        let client = RawBoringSSLPeer(
+            .init(isServer: false, acceptedPeerCertTypes: [rpk], rawPublicKeyIdentity: identity, collectsSessions: true)
+        )
+        // BoringSSL holds a server's session tickets back until the server writes.
+        let outcome = try self.handshake(NIOSSLServerHandler(context: context), with: client, writeAfterHandshake: "hi")
+        self.assertHandshakeSucceeded(outcome, client, file: file, line: line)
+        XCTAssertFalse(client.isSessionReused, file: file, line: line)
+        return try XCTUnwrap(client.receivedSessions.first, "NIOSSL issued no session", file: file, line: line)
     }
 
     private func assertHandshakeSucceeded(
@@ -935,6 +1173,25 @@ extension RawPublicKeyTests {
         configuration.trustedRawPublicKeys = [pin]
         configuration.certificateVerification = .noHostnameVerification
         return configuration
+    }
+
+    /// A client and a server that each pin the other's raw public key, and the two public keys.
+    private func makeMutualRawPublicKeyPair() throws -> (
+        pair: InMemoryTLSPair, serverKey: NIOSSLPublicKey, clientKey: NIOSSLPublicKey
+    ) {
+        let server = makeP256Identity()
+        let client = makeP256Identity()
+        let pair = try InMemoryTLSPair(
+            clientConfiguration: self.makeRawPublicKeyClientConfiguration(
+                pinning: server.publicKey,
+                identity: client.privateKey
+            ),
+            serverConfiguration: self.makeRawPublicKeyServerConfiguration(
+                identity: server.privateKey,
+                pinning: client.publicKey
+            )
+        )
+        return (pair, server.publicKey, client.publicKey)
     }
 
     /// Pre-shared keys that would let both sides agree on a key without any certificate.

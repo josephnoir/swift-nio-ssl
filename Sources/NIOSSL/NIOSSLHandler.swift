@@ -58,6 +58,10 @@ public class NIOSSLHandler: ChannelInboundHandler, ChannelOutboundHandler, Remov
     private var closePromise: EventLoopPromise<Void>?
     private var shutdownPromise: EventLoopPromise<Void>?
     private var didDeliverData: Bool = false
+    /// Whether the handshake has completed successfully. BoringSSL keeps a peer key that was rejected, or never
+    /// proven, in the session after a failed handshake, so `peerAuthenticatedRawPublicKey` only reports a key once
+    /// this is set.
+    private var handshakeSucceeded = false
     private var storedContext: ChannelHandlerContext? = nil
     private var shutdownTimeout: TimeAmount
     private let additionalPeerCertificateVerificationCallback: _NIOAdditionalPeerCertificateVerificationCallback?
@@ -462,6 +466,10 @@ public class NIOSSLHandler: ChannelInboundHandler, ChannelOutboundHandler, Remov
     }
 
     private func completeHandshake(context: ChannelHandlerContext) {
+        // Before anything is fired, so `peerAuthenticatedRawPublicKey` already works in the `handshakeCompleted`
+        // event.
+        self.handshakeSucceeded = true
+
         writeDataToNetwork(context: context, promise: nil)
 
         // TODO(cory): This event should probably fire out of the BoringSSL info callback.
@@ -863,6 +871,26 @@ extension NIOSSLHandler {
         self.connection.getPeerCertificate()
     }
 
+    /// The raw public key (RFC 7250) the peer authenticated with.
+    ///
+    /// `nil` until this side's handshake has completed successfully, and `nil` if the peer didn't authenticate with
+    /// a raw public key. Only a side that sets ``TLSConfiguration/trustedRawPublicKeys`` accepts one. Unlike
+    /// ``peerCertificate``, which reports the peer's certificate as soon as it arrives, this never reports a key that
+    /// the handshake didn't authenticate. The key is one of the pinned keys, and the peer proved that it holds the
+    /// matching private key.
+    ///
+    /// On a server, a client that resumes a session doesn't present its key again. It authenticates with the
+    /// session's resumption secret instead, and this reports the key it authenticated with when the session was
+    /// established.
+    ///
+    /// Must be called on the channel's event loop.
+    public var peerAuthenticatedRawPublicKey: NIOSSLPublicKey? {
+        guard self.handshakeSucceeded else {
+            return nil
+        }
+        return self.connection.getPeerRawPublicKey()
+    }
+
     /// Return the *validated* certificate chain from the verified peer after handshake has completed.
     ///
     /// This property will only contain a value if the handler was initialized with a custom certificate verification
@@ -899,6 +927,14 @@ extension Channel {
         }
     }
 
+    /// API to retrieve the raw public key the peer authenticated with off the `Channel`.
+    /// See ``NIOSSLHandler/peerAuthenticatedRawPublicKey``.
+    public func nioSSL_peerAuthenticatedRawPublicKey() -> EventLoopFuture<NIOSSLPublicKey?> {
+        self.pipeline.handler(type: NIOSSLHandler.self).map {
+            $0.peerAuthenticatedRawPublicKey
+        }
+    }
+
     /// API to retrieve the *validated* certificate chain of the peer. See ``NIOSSLHandler/peerValidatedCertificateChain``.
     public func nioSSL_peerValidatedCertificateChain() -> EventLoopFuture<ValidatedCertificateChain?> {
         self.pipeline.handler(type: NIOSSLHandler.self).map {
@@ -918,6 +954,13 @@ extension ChannelPipeline.SynchronousOperations {
     public func nioSSL_peerCertificate() throws -> NIOSSLCertificate? {
         let handler = try self.handler(type: NIOSSLHandler.self)
         return handler.peerCertificate
+    }
+
+    /// API to retrieve the raw public key the peer authenticated with directly from the `ChannelPipeline`.
+    /// See ``NIOSSLHandler/peerAuthenticatedRawPublicKey``.
+    public func nioSSL_peerAuthenticatedRawPublicKey() throws -> NIOSSLPublicKey? {
+        let handler = try self.handler(type: NIOSSLHandler.self)
+        return handler.peerAuthenticatedRawPublicKey
     }
 
     /// API to retrieve the *validated* certificate chain of the peer. See ``NIOSSLHandler/peerValidatedCertificateChain``.
