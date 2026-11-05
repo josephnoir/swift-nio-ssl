@@ -18,9 +18,17 @@
 ///
 /// Public keys can be extracted from ``NIOSSLCertificate`` objects, or created from a DER or PEM
 /// encoded SubjectPublicKeyInfo with ``init(bytes:format:)``, for example to compare them against a
-/// known key.
+/// known key, or to pin the raw public key (RFC 7250) of a peer with
+/// ``TLSConfiguration/trustedRawPublicKeys``.
 public final class NIOSSLPublicKey {
     private let ref: OpaquePointer  // <EVP_PKEY>
+
+    /// Calls `body` with this key's `EVP_PKEY`, which `body` must neither modify nor let escape.
+    internal func withUnsafeEVPPKEYPointer<ReturnType>(
+        _ body: (OpaquePointer) throws -> ReturnType
+    ) rethrows -> ReturnType {
+        try body(self.ref)
+    }
 
     fileprivate init(withOwnedReference ref: OpaquePointer) {
         self.ref = ref

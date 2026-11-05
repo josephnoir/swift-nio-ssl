@@ -71,6 +71,10 @@ public struct NIOSSLClientTLSProvider<Bootstrap: NIOClientTCPBootstrapProtocol>:
         try serverHostname.map {
             try $0.validateSNIServerName()
         }
+        // The handler would throw as well, but only once `enableTLS` creates it for a connection.
+        if customVerificationCallback != nil || additionalPeerCertificateVerificationCallback != nil {
+            try context.configuration.validateCustomVerificationCallback()
+        }
         self.context = context
         self.serverHostname = serverHostname
         self.customVerificationCallback = customVerificationCallback
@@ -87,6 +91,9 @@ public struct NIOSSLClientTLSProvider<Bootstrap: NIOClientTCPBootstrapProtocol>:
     ///
     ///         If set, this callback is provided the certificates presented by the peer. NIOSSL will not have pre-processed them. The callback will not be used if the
     ///         ``TLSConfiguration`` that was used to construct the ``NIOSSLContext`` has ``TLSConfiguration/certificateVerification`` set to ``CertificateVerification/none``.
+    ///         It can't be combined with ``TLSConfiguration/trustedRawPublicKeys``.
+    /// - throws: ``NIOSSLExtraError/invalidRawPublicKeyConfiguration`` if `customVerificationCallback` is set and the
+    ///     context's configuration sets ``TLSConfiguration/trustedRawPublicKeys``.
     @preconcurrency
     public init(
         context: NIOSSLContext,
@@ -120,6 +127,9 @@ public struct NIOSSLClientTLSProvider<Bootstrap: NIOClientTCPBootstrapProtocol>:
     ///       additional intermediate certificates). The *validated* certificate chain returned in the promise result
     ///       **must** be a verified path to a trusted root. Importantly, the certificates presented by the peer should
     ///       not be assumed to be valid.
+    ///       - The callback can't be combined with ``TLSConfiguration/trustedRawPublicKeys``.
+    /// - throws: ``NIOSSLExtraError/invalidRawPublicKeyConfiguration`` if the context's configuration sets
+    ///     ``TLSConfiguration/trustedRawPublicKeys``.
     public init(
         context: NIOSSLContext,
         serverHostname: String?,
@@ -139,8 +149,9 @@ public struct NIOSSLClientTLSProvider<Bootstrap: NIOClientTCPBootstrapProtocol>:
     /// Enable TLS on the bootstrap. This is not a function you will typically call as a user, it is called by
     /// `NIOClientTCPBootstrap`.
     public func enableTLS(_ bootstrap: Bootstrap) -> Bootstrap {
-        // NIOSSLClientHandler.init only throws because of `malloc` error and invalid SNI hostnames. We want to crash
-        // on malloc error and we pre-checked the SNI hostname in `init` so that should be impossible here.
+        // NIOSSLClientHandler.init only throws because of `malloc` error, invalid SNI hostnames and custom verification
+        // callbacks in raw public key mode. We want to crash on malloc error, and we pre-checked the other two in
+        // `init`, so that should be impossible here.
         bootstrap.protocolHandlers {
             [context, serverHostname, customVerificationCallback, additionalPeerCertificateVerificationCallback] in
             [

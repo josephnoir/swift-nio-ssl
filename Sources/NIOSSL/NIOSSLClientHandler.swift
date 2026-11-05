@@ -78,6 +78,9 @@ public final class NIOSSLClientHandler: NIOSSLHandler {
         serverHostname: String?,
         verificationCallback: NIOSSLVerificationCallback? = nil
     ) throws {
+        if verificationCallback != nil {
+            try context.configuration.validateCustomVerificationCallback()
+        }
         guard let connection = context.createConnection() else {
             fatalError("Failed to create new connection in NIOSSLContext")
         }
@@ -256,6 +259,11 @@ public final class NIOSSLClientHandler: NIOSSLHandler {
         maxWriteSize: Int = defaultMaxWriteSize,
         configuration: Configuration = .init()
     ) throws {
+        if optionalCustomVerificationCallbackManager != nil
+            || optionalAdditionalPeerCertificateVerificationCallback != nil
+        {
+            try context.configuration.validateCustomVerificationCallback()
+        }
         guard let connection = context.createConnection() else {
             fatalError("Failed to create new connection in NIOSSLContext")
         }

@@ -59,10 +59,18 @@ internal final class SSLConnection {
 
     /// Whether certificate hostnames should be validated.
     var validateHostnames: Bool {
+        // A raw public key is the peer's identity on its own, so there is no name to validate.
+        if self.parentContext.configuration.isRawPublicKeyMode {
+            return false
+        }
         if case .fullVerification = parentContext.configuration.certificateVerification {
             return true
         }
         return false
+    }
+
+    internal var _testOnly_verifyMode: CInt {
+        SSL_get_verify_mode(self.ssl)
     }
 
     init(ownedSSL: OpaquePointer, parentContext: NIOSSLContext) {
@@ -129,6 +137,12 @@ internal final class SSLConnection {
     ///
     /// This is deprecated in favour of the new-style verification callback in SSLContext.
     func setVerificationCallback(_ callback: @escaping NIOSSLVerificationCallback) {
+        // Raw public key mode's callback takes precedence, so BoringSSL would silently never call this one. Handlers
+        // that can throw reject this earlier. Not a precondition, which `-Ounchecked` drops.
+        if self.parentContext.configuration.isRawPublicKeyMode {
+            fatalError("Custom verification callbacks can't be combined with TLSConfiguration.trustedRawPublicKeys")
+        }
+
         // Store the verification callback. We need to do this to keep it alive throughout the connection.
         // We'll drop this when we're told that it's no longer needed to ensure we break the reference cycles
         // that this callback inevitably produces.
@@ -169,6 +183,12 @@ internal final class SSLConnection {
     }
 
     func setCustomVerificationCallback(_ callbackManager: CustomVerifyManager) {
+        // This would replace raw public key mode's pin check. Handlers that can throw reject this earlier. Not a
+        // precondition, which `-Ounchecked` drops.
+        if self.parentContext.configuration.isRawPublicKeyMode {
+            fatalError("Custom verification callbacks can't be combined with TLSConfiguration.trustedRawPublicKeys")
+        }
+
         // Store the verification callback. We need to do this to keep it alive throughout the connection.
         // We'll drop this when we're told that it's no longer needed to ensure we break the reference cycles
         // that this callback inevitably produces.

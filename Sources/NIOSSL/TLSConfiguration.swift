@@ -397,6 +397,22 @@ public struct TLSConfiguration {
     /// Defaults to `nil`.
     public var rawPublicKeyIdentity: NIOSSLPrivateKey? = nil
 
+    /// Public keys the peer may authenticate with, as raw public keys (RFC 7250).
+    ///
+    /// When set, this side only accepts raw public keys from its peer, over TLS 1.3. A peer that
+    /// presents an X.509 certificate, or a raw public key that isn't in this list, fails the handshake.
+    /// On a server, this also makes client authentication mandatory: a client that presents no key
+    /// fails as well. An empty list is a configuration error, and so is a key that isn't an RSA, ECDSA
+    /// P-256, P-384 or P-521, Ed25519 or ML-DSA key. Assign the whole list: appending to the
+    /// `nil` default with `?.append` does nothing. ``trustRoots``, ``additionalTrustRoots`` and hostname
+    /// validation aren't used. ``minimumTLSVersion`` must be ``TLSVersion/tlsv13`` and
+    /// ``maximumTLSVersion`` must not be lower. ``certificateVerification`` must be
+    /// ``CertificateVerification/fullVerification`` or ``CertificateVerification/noHostnameVerification``.
+    /// Custom verification callbacks can't be used with it: creating a ``NIOSSLClientHandler`` or
+    /// ``NIOSSLClientTLSProvider`` with one throws, and creating a ``NIOSSLServerHandler`` with one traps.
+    /// Defaults to `nil`.
+    public var trustedRawPublicKeys: [NIOSSLPublicKey]? = nil
+
     internal var _pskClientIdentityProvider: _NIOPSKClientIdentityProvider?
     internal var _pskServerIdentityProvider: _NIOPSKServerIdentityProvider?
 
@@ -619,6 +635,7 @@ extension TLSConfiguration {
             && self.trustRoots == comparing.trustRoots && self.additionalTrustRoots == comparing.additionalTrustRoots
             && self.certificateChain == comparing.certificateChain && self.privateKey == comparing.privateKey
             && self.rawPublicKeyIdentity == comparing.rawPublicKeyIdentity
+            && self.trustedRawPublicKeys == comparing.trustedRawPublicKeys
             && self.encodedApplicationProtocols == comparing.encodedApplicationProtocols
             && self.shutdownTimeout == comparing.shutdownTimeout && isKeyLoggerCallbacksEqual
             && self.renegotiationSupport == comparing.renegotiationSupport
@@ -644,6 +661,7 @@ extension TLSConfiguration {
         hasher.combine(certificateChain)
         hasher.combine(privateKey)
         hasher.combine(self.rawPublicKeyIdentity)
+        hasher.combine(self.trustedRawPublicKeys)
         hasher.combine(encodedApplicationProtocols)
         hasher.combine(shutdownTimeout)
         hasher.combine(ClosureBits(keyLogCallback))
@@ -725,7 +743,8 @@ extension TLSConfiguration {
     /// (RFC 7250).
     ///
     /// Like ``makeServerConfiguration(certificateChain:privateKey:)``, but without an X.509
-    /// identity and with ``minimumTLSVersion`` set to ``TLSVersion/tlsv13``.
+    /// identity and with ``minimumTLSVersion`` set to ``TLSVersion/tlsv13``. To require pinned
+    /// client keys, also set ``trustedRawPublicKeys`` and ``certificateVerification``.
     public static func makeServerConfiguration(rawPublicKeyIdentity: NIOSSLPrivateKey) -> TLSConfiguration {
         var configuration = TLSConfiguration(
             cipherSuites: defaultCipherSuites,
@@ -1194,6 +1213,23 @@ extension TLSConfiguration {
             // here is _semantic_: we have to filter the manual overrides array becuase
             // that order was specified by the user, and we want to honor it.
             return manualOverrides.filter { keyRequirements.contains($0) }
+        }
+    }
+
+    /// Whether this side verifies its peer against `trustedRawPublicKeys` ("raw public key mode").
+    internal var isRawPublicKeyMode: Bool {
+        self.trustedRawPublicKeys != nil
+    }
+
+    /// Throws if a custom verification callback can't be used with this configuration.
+    ///
+    /// In raw public key mode a custom callback would replace the pin check, and the callbacks only take X.509
+    /// certificates. Handlers that can throw call this. The others trap when they install the callback.
+    internal func validateCustomVerificationCallback() throws {
+        if self.isRawPublicKeyMode {
+            throw NIOSSLExtraError.invalidRawPublicKeyConfiguration(
+                reason: "custom verification callbacks can't be combined with trustedRawPublicKeys"
+            )
         }
     }
 }

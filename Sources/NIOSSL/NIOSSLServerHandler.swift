@@ -32,6 +32,9 @@ public final class NIOSSLServerHandler: NIOSSLHandler {
 
     @available(*, deprecated, renamed: "init(context:customVerificationCallback:)")
     public init(context: NIOSSLContext, verificationCallback: NIOSSLVerificationCallback? = nil) throws {
+        if verificationCallback != nil {
+            try context.configuration.validateCustomVerificationCallback()
+        }
         guard let connection = context.createConnection() else {
             fatalError("Failed to create new connection in NIOSSLContext")
         }
@@ -59,6 +62,8 @@ public final class NIOSSLServerHandler: NIOSSLHandler {
     ///
     ///         If set, this callback is provided the certificates presented by the peer. NIOSSL will not have pre-processed them. The callback will not be used if the
     ///         ``TLSConfiguration`` that was used to construct the ``NIOSSLContext`` has ``TLSConfiguration/certificateVerification`` set to ``CertificateVerification/none``.
+    ///         The callback can't be combined with ``TLSConfiguration/trustedRawPublicKeys``. This initializer can't
+    ///         throw, so it traps with `fatalError` if the context's configuration sets it.
     ///
     /// - Note: Use ``init(context:customVerificationCallbackWithMetadata:)`` to provide a custom verification
     ///   callback where the peer's *validated* certificate chain can be returned. This data can then be accessed from
@@ -83,6 +88,8 @@ public final class NIOSSLServerHandler: NIOSSLHandler {
     ///         accessed via ``NIOSSLHandler/peerValidatedCertificateChain``. The callback will not be used if the
     ///         ``TLSConfiguration`` that was used to construct the ``NIOSSLContext`` has
     ///         ``TLSConfiguration/certificateVerification`` set to ``CertificateVerification/none``.
+    ///         The callback can't be combined with ``TLSConfiguration/trustedRawPublicKeys``. This initializer can't
+    ///         throw, so it traps with `fatalError` if the context's configuration sets it.
     ///
     ///       - This callback is provided the certificates presented by the peer. NIOSSL will not have pre-processed
     ///       them. Therefore, a validated chain must be derived *within* this callback (potentially involving fetching
@@ -110,6 +117,8 @@ public final class NIOSSLServerHandler: NIOSSLHandler {
     ///
     ///         If set, this callback is provided the certificates presented by the peer. NIOSSL will not have pre-processed them. The callback will not be used if the
     ///         ``TLSConfiguration`` that was used to construct the ``NIOSSLContext`` has ``TLSConfiguration/certificateVerification`` set to ``CertificateVerification/none``.
+    ///         The callback can't be combined with ``TLSConfiguration/trustedRawPublicKeys``. This initializer can't
+    ///         throw, so it traps with `fatalError` if the context's configuration sets it.
     ///     - configuration: Configuration for this handler.
     ///
     /// - Note: Use ``init(context:configuration:customVerificationCallbackWithMetadata:)`` to provide a custom
@@ -138,6 +147,8 @@ public final class NIOSSLServerHandler: NIOSSLHandler {
     ///         accessed via ``NIOSSLHandler/peerValidatedCertificateChain``. The callback will not be used if the
     ///         ``TLSConfiguration`` that was used to construct the ``NIOSSLContext`` has
     ///         ``TLSConfiguration/certificateVerification`` set to ``CertificateVerification/none``.
+    ///         The callback can't be combined with ``TLSConfiguration/trustedRawPublicKeys``. This initializer can't
+    ///         throw, so it traps with `fatalError` if the context's configuration sets it.
     ///
     ///       - This callback is provided the certificates presented by the peer. NIOSSL will not have pre-processed
     ///       them. Therefore, a validated chain must be derived *within* this callback (potentially involving fetching
@@ -160,6 +171,7 @@ public final class NIOSSLServerHandler: NIOSSLHandler {
     }
 
     /// - warning: This API is not guaranteed to be stable and is likely to be changed without further notice, hence the underscore prefix.
+    ///   Traps with `fatalError` if the context's configuration sets ``TLSConfiguration/trustedRawPublicKeys``.
     public static func _makeSSLServerHandler(
         context: NIOSSLContext,
         additionalPeerCertificateVerificationCallback: @escaping _NIOAdditionalPeerCertificateVerificationCallback

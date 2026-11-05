@@ -19,6 +19,7 @@
 - ``certificateChain``
 - ``privateKey``
 - ``rawPublicKeyIdentity``
+- ``trustedRawPublicKeys``
 - ``applicationProtocols``
 - ``shutdownTimeout``
 - ``keyLogCallback``

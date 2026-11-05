@@ -1782,7 +1782,7 @@ class TLSConfigurationTest: XCTestCase {
         // so that we're testing these best effort functions.
         XCTAssertEqual(
             MemoryLayout<TLSConfiguration>.size,
-            242,
+            250,
             "TLSConfiguration has changed size: you probably need to update this test!"
         )
 
@@ -1835,6 +1835,7 @@ class TLSConfigurationTest: XCTestCase {
             { $0.certificateChain = [.certificate(TLSConfigurationTest.cert1)] },
             { $0.privateKey = .privateKey(TLSConfigurationTest.key1) },
             { $0.rawPublicKeyIdentity = TLSConfigurationTest.key1 },
+            { $0.trustedRawPublicKeys = [makeP256Identity().publicKey] },
             { $0.applicationProtocols = ["h2"] },
             { $0.shutdownTimeout = .seconds((60 * 24 * 24) + 1) },
             { $0.keyLogCallback = { _ in } },

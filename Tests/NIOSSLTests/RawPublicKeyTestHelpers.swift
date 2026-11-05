@@ -98,7 +98,8 @@ final class InMemoryTLSPair {
     }
 }
 
-/// A TLS client or server driven directly through BoringSSL, to see what NIOSSL presents.
+/// A TLS client or server driven directly through BoringSSL, to see what NIOSSL presents, or to present
+/// what NIOSSL never would.
 ///
 /// The peer verifies nothing. Its custom verify callback accepts whatever NIOSSL presents, and BoringSSL
 /// records it in the session.
@@ -115,10 +116,16 @@ final class RawBoringSSLPeer {
         var maximumVersion: CInt = TLS1_3_VERSION
         /// The `TLSEXT_cert_type_*` values the peer accepts from NIOSSL, in preference order.
         var acceptedPeerCertTypes: [UInt8] = [UInt8(TLSEXT_cert_type_x509)]
+        /// A raw public key to present without holding its private key, like an attacker that copied a
+        /// pinned key. The peer signs the handshake with 64 zero bytes.
+        var forgedRawPublicKey: NIOSSLPublicKey? = nil
         var certificateChain: [NIOSSLCertificate] = []
         var privateKey: NIOSSLPrivateKey? = nil
         /// Only used by servers.
         var clientCertificateRequest: ClientCertificateRequest = .none
+        /// Offers only a raw public key as the client certificate type, without holding one. BoringSSL then
+        /// negotiates raw public keys and sends no key. Only used by clients.
+        var offersRawPublicKeyWithoutHavingOne = false
     }
 
     private let ssl: OpaquePointer
@@ -126,6 +133,8 @@ final class RawBoringSSLPeer {
     private let readBIO: OpaquePointer
     /// Holds the bytes for NIOSSL. Owned by `ssl`.
     private let writeBIO: OpaquePointer
+    /// Signs for `Configuration.forgedRawPublicKey`. BoringSSL only borrows it, so it must outlive `ssl`.
+    private let forgedKeyMethod: UnsafeMutablePointer<SSL_PRIVATE_KEY_METHOD>
 
     private(set) var isHandshakeComplete = false
 
@@ -183,6 +192,18 @@ final class RawBoringSSLPeer {
         }
         SSL_CTX_set_custom_verify(context, verifyMode) { _, _ in ssl_verify_ok }
 
+        if configuration.offersRawPublicKeyWithoutHavingOne {
+            precondition(SSL_CTX_set1_available_client_cert_types(context, [UInt8(TLSEXT_cert_type_rpk)], 1) == 1)
+        }
+        let forgedKeyMethod = UnsafeMutablePointer<SSL_PRIVATE_KEY_METHOD>.allocate(capacity: 1)
+        forgedKeyMethod.initialize(to: SSL_PRIVATE_KEY_METHOD(sign: signWithZeros, decrypt: nil, complete: nil))
+        if let forgedKey = configuration.forgedRawPublicKey {
+            let credential = forgedKey.withUnsafeEVPPKEYPointer {
+                SSL_CREDENTIAL_new_raw_public_key_custom($0, forgedKeyMethod)
+            }!
+            precondition(SSL_CTX_add1_credential(context, credential) == 1)
+            SSL_CREDENTIAL_free(credential)
+        }
         if let leaf = configuration.certificateChain.first {
             precondition(leaf.withUnsafeMutableX509Pointer { SSL_CTX_use_certificate(context, $0) } == 1)
         }
@@ -196,6 +217,7 @@ final class RawBoringSSLPeer {
         self.ssl = SSL_new(context)!
         self.readBIO = BIO_new(BIO_s_mem())!
         self.writeBIO = BIO_new(BIO_s_mem())!
+        self.forgedKeyMethod = forgedKeyMethod
         SSL_set_bio(self.ssl, self.readBIO, self.writeBIO)
         if configuration.isServer {
             SSL_set_accept_state(self.ssl)
@@ -206,6 +228,8 @@ final class RawBoringSSLPeer {
 
     deinit {
         SSL_free(self.ssl)
+        // The SSL held the last reference to a credential that uses the method.
+        self.forgedKeyMethod.deallocate()
     }
 
     /// Feeds NIOSSL's bytes to the peer, drives `SSL_do_handshake` and returns the bytes for NIOSSL.
@@ -239,6 +263,25 @@ final class RawBoringSSLPeer {
         precondition(Int(read) == pending)
         return output
     }
+}
+
+/// The `sign` of `RawBoringSSLPeer`'s forged key: without the private key, it can only make up a signature.
+private func signWithZeros(
+    ssl: OpaquePointer?,
+    out: UnsafeMutablePointer<UInt8>?,
+    outLength: UnsafeMutablePointer<Int>?,
+    maxOut: Int,
+    signatureAlgorithm: UInt16,
+    in: UnsafePointer<UInt8>?,
+    inLength: Int
+) -> ssl_private_key_result_t {
+    let signatureLength = 64
+    guard let out, let outLength, maxOut >= signatureLength else {
+        return ssl_private_key_failure
+    }
+    out.initialize(repeating: 0, count: signatureLength)
+    outLength.pointee = signatureLength
+    return ssl_private_key_success
 }
 
 /// Shuttles bytes between `channel` and `peer` until neither side produces output.

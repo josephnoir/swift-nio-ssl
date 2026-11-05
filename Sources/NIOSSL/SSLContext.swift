@@ -295,6 +295,36 @@ private func sslContextCallback(ssl: OpaquePointer?, arg: UnsafeMutableRawPointe
     }
 }
 
+/// The verify callback of raw public key mode: accepts the peer if, and only if, it presented a raw public key
+/// that is one of the context's `trustedRawPublicKeys`.
+///
+/// This runs before the peer has proven that it holds the private key. The handshake signature proves that
+/// afterwards.
+private func rawPublicKeyVerifyCallback(
+    ssl: OpaquePointer?,
+    outAlert: UnsafeMutablePointer<UInt8>?
+) -> ssl_verify_result_t {
+    guard let ssl, SSL_get_peer_cert_type(ssl) == TLSEXT_cert_type_rpk, let peerKey = SSL_get0_peer_rpk(ssl) else {
+        return ssl_verify_invalid
+    }
+
+    let parentSwiftContext = NIOSSLContext.lookupFromRawContext(ssl: ssl)
+
+    // Only raw public key mode installs this callback, so there are always pins. If there aren't, reject the peer.
+    guard let pinnedKeys = parentSwiftContext.configuration.trustedRawPublicKeys else {
+        return ssl_verify_invalid
+    }
+
+    // A linear scan, which is fine for the few keys a configuration pins. Large pin sets would need an index by
+    // SPKI hash instead.
+    for pinnedKey in pinnedKeys {
+        if pinnedKey.withUnsafeEVPPKEYPointer({ EVP_PKEY_eq(peerKey, $0) }) == 1 {
+            return ssl_verify_ok
+        }
+    }
+    return ssl_verify_invalid
+}
+
 /// A wrapper class that encapsulates BoringSSL's `SSL_CTX *` object.
 ///
 /// This object is thread-safe and can be shared across TLS connections in your application. Even if the connections
@@ -403,24 +433,30 @@ public final class NIOSSLContext {
         // However, to avoid closely coupling this code with other parts (e.g. the platform-specific
         // concerns, and the defaulting of `trustRoots` to `.default` when `nil`), we unilaterally
         // convert any `additionalTrustRoots` of type `.file` to `.certificates`.
+        //
+        // Raw public key mode doesn't use trust roots, so it doesn't load them either.
         var configuration = configuration
-        configuration.additionalTrustRoots = try configuration.additionalTrustRoots.map { trustRoots in
-            switch trustRoots {
-            case .file(let path):
-                return .certificates(try NIOSSLCertificate.fromPEMFile(path))
-            default:
-                return trustRoots
+        if configuration.isRawPublicKeyMode {
+            NIOSSLContext.configureRawPublicKeyVerification(context: context)
+        } else {
+            configuration.additionalTrustRoots = try configuration.additionalTrustRoots.map { trustRoots in
+                switch trustRoots {
+                case .file(let path):
+                    return .certificates(try NIOSSLCertificate.fromPEMFile(path))
+                default:
+                    return trustRoots
+                }
             }
-        }
 
-        // Configure certificate validation
-        try NIOSSLContext.configureCertificateValidation(
-            context: context,
-            verification: configuration.certificateVerification,
-            trustRoots: configuration.trustRoots,
-            additionalTrustRoots: configuration.additionalTrustRoots,
-            sendCANames: configuration.sendCANameList
-        )
+            // Configure certificate validation
+            try NIOSSLContext.configureCertificateValidation(
+                context: context,
+                verification: configuration.certificateVerification,
+                trustRoots: configuration.trustRoots,
+                additionalTrustRoots: configuration.additionalTrustRoots,
+                sendCANames: configuration.sendCANameList
+            )
+        }
 
         // Configure verification algorithms
         if let verifySignatureAlgorithms = configuration.verifySignatureAlgorithms {
@@ -547,23 +583,26 @@ public final class NIOSSLContext {
         let conn = SSLConnection(ownedSSL: ssl, parentContext: self)
 
         // If we need to turn on the validation on Apple platforms, do it here.
+        // Raw public key mode verifies with its own callback, which this one would replace.
         #if canImport(Darwin)
-        switch self.configuration.trustRoots {
-        case .some(.default), .none:
-            conn.setCustomVerificationCallback(
-                CustomVerifyManager(callback: {
-                    do {
-                        conn.performSecurityFrameworkValidation(
-                            promise: $0,
-                            peerCertificates: try conn.getPeerCertificatesAsSecCertificate()
-                        )
-                    } catch {
-                        $0.fail(error)
-                    }
-                })
-            )
-        case .some(.certificates), .some(.file):
-            break
+        if !self.configuration.isRawPublicKeyMode {
+            switch self.configuration.trustRoots {
+            case .some(.default), .none:
+                conn.setCustomVerificationCallback(
+                    CustomVerifyManager(callback: {
+                        do {
+                            conn.performSecurityFrameworkValidation(
+                                promise: $0,
+                                peerCertificates: try conn.getPeerCertificatesAsSecCertificate()
+                            )
+                        } catch {
+                            $0.fail(error)
+                        }
+                    })
+                )
+            case .some(.certificates), .some(.file):
+                break
+            }
         }
         #endif
 
@@ -665,6 +704,52 @@ extension NIOSSLContext {
                 )
             }
         }
+
+        if let trustedRawPublicKeys = configuration.trustedRawPublicKeys {
+            // Most likely pins that failed to load. Say so now, rather than reject every peer.
+            if trustedRawPublicKeys.isEmpty {
+                throw NIOSSLExtraError.invalidRawPublicKeyConfiguration(reason: "trustedRawPublicKeys is empty")
+            }
+
+            // BoringSSL rejects a peer's key of any other type, so such a pin could never match.
+            let hasUnusablePin = trustedRawPublicKeys.contains { pin in
+                !pin.withUnsafeEVPPKEYPointer { NIOSSLContext.canAuthenticateAsRawPublicKey($0) }
+            }
+            if hasUnusablePin {
+                throw NIOSSLExtraError.invalidRawPublicKeyConfiguration(
+                    reason:
+                        "trustedRawPublicKeys may only contain RSA, ECDSA P-256, P-384 or P-521, Ed25519 or ML-DSA keys"
+                )
+            }
+
+            switch configuration.minimumTLSVersion {
+            case .tlsv13:
+                break
+            case .tlsv1, .tlsv11, .tlsv12:
+                throw NIOSSLExtraError.invalidRawPublicKeyConfiguration(
+                    reason: "trustedRawPublicKeys requires minimumTLSVersion .tlsv13"
+                )
+            }
+
+            switch configuration.maximumTLSVersion {
+            case .some(.tlsv13), .none:
+                break
+            case .some(.tlsv1), .some(.tlsv11), .some(.tlsv12):
+                throw NIOSSLExtraError.invalidRawPublicKeyConfiguration(
+                    reason: "trustedRawPublicKeys requires TLS 1.3, but maximumTLSVersion is lower"
+                )
+            }
+
+            switch configuration.certificateVerification {
+            case .fullVerification, .noHostnameVerification:
+                break
+            case .none:
+                throw NIOSSLExtraError.invalidRawPublicKeyConfiguration(
+                    reason:
+                        "trustedRawPublicKeys requires certificateVerification .fullVerification or .noHostnameVerification"
+                )
+            }
+        }
     }
 
     /// Offers `identity` as a raw public key, next to any X.509 identity of `context`.
@@ -717,6 +802,21 @@ extension NIOSSLContext {
                 certificateTypes.count
             )
             precondition(1 == returnCode)
+        }
+    }
+
+    /// Makes `context` accept only raw public keys from the peer, and only the ones in `trustedRawPublicKeys`.
+    ///
+    /// This replaces certificate validation, so no trust roots are loaded.
+    private static func configureRawPublicKeyVerification(context: OpaquePointer) {
+        // BoringSSL only checks that the list is valid, so this can't fail.
+        let returnCode = SSL_CTX_set1_accepted_peer_cert_types(context, [UInt8(TLSEXT_cert_type_rpk)], 1)
+        precondition(1 == returnCode)
+
+        // Servers require a client key. The mode must never be `SSL_VERIFY_NONE`, under which BoringSSL ignores a
+        // rejecting callback.
+        SSL_CTX_set_custom_verify(context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT) {
+            rawPublicKeyVerifyCallback(ssl: $0, outAlert: $1)
         }
     }
 }

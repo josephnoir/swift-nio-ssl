@@ -84,6 +84,13 @@ public class NIOSSLHandler: ChannelInboundHandler, ChannelOutboundHandler, Remov
             additionalPeerCertificateVerificationCallback == nil || tlsConfiguration.certificateVerification != .none,
             "TLSConfiguration.certificateVerification must be either set to .optionalVerification, .noHostnameVerification, or .fullVerification if additionalPeerCertificateVerificationCallback is specified"
         )
+        // The callback needs an X.509 peer certificate, which raw public key mode never accepts. Handlers that can
+        // throw reject this earlier. Not a precondition, which `-Ounchecked` drops.
+        if additionalPeerCertificateVerificationCallback != nil && tlsConfiguration.isRawPublicKeyMode {
+            fatalError(
+                "Additional peer certificate verification callbacks can't be combined with TLSConfiguration.trustedRawPublicKeys"
+            )
+        }
         self.connection = connection
         // 96 brings the total size of the buffer to just shy of one page
         self.bufferedActions = MarkedCircularBuffer(initialCapacity: 96)
