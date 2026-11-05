@@ -200,6 +200,7 @@ extension NIOSSLExtraError {
         case unknownPrivateKeyFileType
         case noForwardProgress
         case failedToLoadPublicKey
+        case invalidRawPublicKeyConfiguration
     }
 }
 
@@ -245,6 +246,13 @@ extension NIOSSLExtraError {
     /// The bytes couldn't be parsed as a supported public key.
     public static let failedToLoadPublicKey = NIOSSLExtraError(baseError: .failedToLoadPublicKey, description: nil)
 
+    /// The TLS configuration's raw public key settings are invalid, or combine raw public keys with an option
+    /// they don't support. The error description names the problem.
+    public static let invalidRawPublicKeyConfiguration = NIOSSLExtraError(
+        baseError: .invalidRawPublicKeyConfiguration,
+        description: nil
+    )
+
     @inline(never)
     internal static func failedToValidateHostname(expectedName: String) -> NIOSSLExtraError {
         let description = "Couldn't find \(expectedName) in certificate from peer"
@@ -272,6 +280,11 @@ extension NIOSSLExtraError {
     @inline(never)
     internal static func failedToLoadPublicKey(reason: String) -> NIOSSLExtraError {
         NIOSSLExtraError(baseError: .failedToLoadPublicKey, description: reason)
+    }
+
+    @inline(never)
+    internal static func invalidRawPublicKeyConfiguration(reason: String) -> NIOSSLExtraError {
+        NIOSSLExtraError(baseError: .invalidRawPublicKeyConfiguration, description: reason)
     }
 }
 

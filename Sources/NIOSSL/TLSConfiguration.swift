@@ -379,6 +379,24 @@ public struct TLSConfiguration {
     /// The private key associated with the leaf certificate.
     public var privateKey: NIOSSLPrivateKeySource?
 
+    /// A private key whose public key is offered as a raw public key (RFC 7250).
+    ///
+    /// The key must be an RSA, ECDSA P-256, P-384 or P-521, Ed25519 or ML-DSA key.
+    ///
+    /// When set, a peer that supports raw public keys can negotiate one and then receives the bare
+    /// public key of this key. Peers that don't support raw public keys keep receiving
+    /// ``certificateChain`` (signed with ``privateKey``), if one is configured. The two identities
+    /// are independent and may use different key types. A server that holds both uses the raw public
+    /// key whenever the client accepts it. A client that holds both offers both, and the server chooses.
+    ///
+    /// ``signingSignatureAlgorithms`` filters both identities. A client whose only identity is a raw
+    /// public key fails against any server that requests a client certificate without negotiating raw
+    /// public keys.
+    ///
+    /// Must not be a custom private key. Can't be combined with ``sslContextCallback``.
+    /// Defaults to `nil`.
+    public var rawPublicKeyIdentity: NIOSSLPrivateKey? = nil
+
     internal var _pskClientIdentityProvider: _NIOPSKClientIdentityProvider?
     internal var _pskServerIdentityProvider: _NIOPSKServerIdentityProvider?
 
@@ -600,6 +618,7 @@ extension TLSConfiguration {
             && self.certificateVerification == comparing.certificateVerification
             && self.trustRoots == comparing.trustRoots && self.additionalTrustRoots == comparing.additionalTrustRoots
             && self.certificateChain == comparing.certificateChain && self.privateKey == comparing.privateKey
+            && self.rawPublicKeyIdentity == comparing.rawPublicKeyIdentity
             && self.encodedApplicationProtocols == comparing.encodedApplicationProtocols
             && self.shutdownTimeout == comparing.shutdownTimeout && isKeyLoggerCallbacksEqual
             && self.renegotiationSupport == comparing.renegotiationSupport
@@ -624,6 +643,7 @@ extension TLSConfiguration {
         hasher.combine(additionalTrustRoots)
         hasher.combine(certificateChain)
         hasher.combine(privateKey)
+        hasher.combine(self.rawPublicKeyIdentity)
         hasher.combine(encodedApplicationProtocols)
         hasher.combine(shutdownTimeout)
         hasher.combine(ClosureBits(keyLogCallback))
@@ -699,6 +719,36 @@ extension TLSConfiguration {
             pskServerProvider: nil,
             pskHint: nil
         )
+    }
+
+    /// Creates a TLS configuration for a server that authenticates only with a raw public key
+    /// (RFC 7250).
+    ///
+    /// Like ``makeServerConfiguration(certificateChain:privateKey:)``, but without an X.509
+    /// identity and with ``minimumTLSVersion`` set to ``TLSVersion/tlsv13``.
+    public static func makeServerConfiguration(rawPublicKeyIdentity: NIOSSLPrivateKey) -> TLSConfiguration {
+        var configuration = TLSConfiguration(
+            cipherSuites: defaultCipherSuites,
+            verifySignatureAlgorithms: nil,
+            signingSignatureAlgorithms: nil,
+            minimumTLSVersion: .tlsv13,
+            maximumTLSVersion: nil,
+            certificateVerification: .none,
+            trustRoots: .default,
+            certificateChain: [],
+            privateKey: nil,
+            applicationProtocols: [],
+            shutdownTimeout: .seconds(5),
+            keyLogCallback: nil,
+            renegotiationSupport: .none,
+            additionalTrustRoots: [],
+            sendCANameList: false,
+            pskClientProvider: nil,
+            pskServerProvider: nil,
+            pskHint: nil
+        )
+        configuration.rawPublicKeyIdentity = rawPublicKeyIdentity
+        return configuration
     }
 
     /// Create a TLS configuration for use with server-side or client-side contexts that uses Pre-Shared Keys for TLS 1.2 and below.

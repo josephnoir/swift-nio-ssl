@@ -320,6 +320,8 @@ public final class NIOSSLContext {
         callbackManager: CallbackManagerProtocol?
     ) throws {
         guard boringSSLIsInitialized else { fatalError("Failed to initialize BoringSSL") }
+        // Run this before creating the context as throwing after will leak it.
+        try NIOSSLContext.validateRawPublicKeyConfiguration(configuration)
         guard let context = SSL_CTX_new(TLS_method()) else {
             fatalError("Failed to create new BoringSSL context")
         }
@@ -468,6 +470,15 @@ public final class NIOSSLContext {
             try handle.usePrivateKeySource(pkey)
         }
 
+        if let rawPublicKeyIdentity = configuration.rawPublicKeyIdentity {
+            try NIOSSLContext.addRawPublicKeyCredential(
+                rawPublicKeyIdentity,
+                signingAlgorithms: configuration.signingSignatureAlgorithms,
+                alsoOfferX509: !configuration.certificateChain.isEmpty,
+                context: context
+            )
+        }
+
         if configuration.encodedApplicationProtocols.count > 0 {
             try NIOSSLContext.setAlpnProtocols(configuration.encodedApplicationProtocols, context: context)
             NIOSSLContext.setAlpnCallback(context: context)
@@ -613,6 +624,100 @@ extension NIOSSLContext {
             { alpnCallback(ssl: $0, out: $1, outlen: $2, in: $3, inlen: $4, appData: $5) },
             nil
         )
+    }
+}
+
+// Raw public keys (RFC 7250)
+extension NIOSSLContext {
+    /// Whether `key` is of a type that can authenticate a TLS peer as a raw public key.
+    ///
+    /// These are the key types that BoringSSL accepts in a peer's SubjectPublicKeyInfo. The list mirrors the one in
+    /// `ssl_parse_peer_subject_public_key_info`, so check it when updating BoringSSL. All of them can sign.
+    private static func canAuthenticateAsRawPublicKey(_ key: OpaquePointer) -> Bool {
+        let keyType = EVP_PKEY_id(key)
+        if keyType == EVP_PKEY_EC {
+            return [NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1].contains(EVP_PKEY_get_ec_curve_nid(key))
+        }
+        return [EVP_PKEY_RSA, EVP_PKEY_ED25519, EVP_PKEY_ML_DSA_44, EVP_PKEY_ML_DSA_65, EVP_PKEY_ML_DSA_87]
+            .contains(keyType)
+    }
+
+    /// Rejects raw public key settings that can't be combined with the rest of `configuration`.
+    private static func validateRawPublicKeyConfiguration(_ configuration: TLSConfiguration) throws {
+        if let identity = configuration.rawPublicKeyIdentity {
+            switch identity.representation {
+            case .native(let key):
+                if !NIOSSLContext.canAuthenticateAsRawPublicKey(key) {
+                    throw NIOSSLExtraError.invalidRawPublicKeyConfiguration(
+                        reason:
+                            "rawPublicKeyIdentity must be an RSA, ECDSA P-256, P-384 or P-521, Ed25519 or ML-DSA key"
+                    )
+                }
+            case .custom:
+                throw NIOSSLExtraError.invalidRawPublicKeyConfiguration(
+                    reason: "rawPublicKeyIdentity can't be a custom private key"
+                )
+            }
+
+            if configuration.sslContextCallback != nil {
+                throw NIOSSLExtraError.invalidRawPublicKeyConfiguration(
+                    reason: "rawPublicKeyIdentity can't be combined with sslContextCallback"
+                )
+            }
+        }
+    }
+
+    /// Offers `identity` as a raw public key, next to any X.509 identity of `context`.
+    ///
+    /// BoringSSL tries added credentials before the X.509 identity that `SSL_CTX_use_certificate` and
+    /// `SSL_CTX_use_PrivateKey` configure, so a server uses the raw public key whenever the client accepts it.
+    private static func addRawPublicKeyCredential(
+        _ identity: NIOSSLPrivateKey,
+        signingAlgorithms: [SignatureAlgorithm]?,
+        alsoOfferX509: Bool,
+        context: OpaquePointer
+    ) throws {
+        // Validation rejected custom keys, so this is a native key.
+        let credential = identity.withUnsafeMutableEVPPKEYPointer { SSL_CREDENTIAL_new_raw_public_key($0) }
+        guard let credential else {
+            throw BoringSSLError.unknownError(BoringSSLError.buildErrorStack())
+        }
+        defer {
+            // Release our reference. Once added, the context holds its own.
+            SSL_CREDENTIAL_free(credential)
+        }
+
+        // A credential must not be modified after it's added, so configure it first.
+        // `SSL_CTX_set_signing_algorithm_prefs` only covers the X.509 identity. Use the user's list rather than
+        // `resolvedSigningSignatureAlgorithms`: the algorithms of a custom X.509 key mustn't restrict this key.
+        if let signingAlgorithms {
+            let returnCode =
+                signingAlgorithms
+                .map { $0.rawValue }
+                .withUnsafeBufferPointer { algo in
+                    SSL_CREDENTIAL_set1_signing_algorithm_prefs(credential, algo.baseAddress, algo.count)
+                }
+            if returnCode != 1 {
+                throw BoringSSLError.unknownError(BoringSSLError.buildErrorStack())
+            }
+        }
+
+        if SSL_CTX_add1_credential(context, credential) != 1 {
+            throw BoringSSLError.unknownError(BoringSSLError.buildErrorStack())
+        }
+
+        // A client derives the certificate types it offers from the added credentials alone, which would leave
+        // out the X.509 identity. Offer both, and let the server choose. Servers ignore this setting.
+        if alsoOfferX509 {
+            // BoringSSL only checks that the list is valid, so this can't fail.
+            let certificateTypes = [UInt8(TLSEXT_cert_type_rpk), UInt8(TLSEXT_cert_type_x509)]
+            let returnCode = SSL_CTX_set1_available_client_cert_types(
+                context,
+                certificateTypes,
+                certificateTypes.count
+            )
+            precondition(1 == returnCode)
+        }
     }
 }
 

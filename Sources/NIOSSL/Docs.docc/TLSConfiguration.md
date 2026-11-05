@@ -7,6 +7,7 @@
 - ``clientDefault``
 - ``makeClientConfiguration()``
 - ``makeServerConfiguration(certificateChain:privateKey:)``
+- ``makeServerConfiguration(rawPublicKeyIdentity:)``
 - ``makePreSharedKeyConfiguration()``
 
 ### Inspecting a configuration
@@ -17,6 +18,7 @@
 - ``trustRoots``
 - ``certificateChain``
 - ``privateKey``
+- ``rawPublicKeyIdentity``
 - ``applicationProtocols``
 - ``shutdownTimeout``
 - ``keyLogCallback``
